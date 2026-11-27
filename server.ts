@@ -57,8 +57,13 @@ function isRetryableQuotaOrTransientError(err: unknown): boolean {
     msg.includes('quota') ||
     msg.includes('503') ||
     msg.includes('unavailable') ||
-    msg.includes('overloaded')
+    msg.includes('overloaded') ||
+    msg.includes('model_timeout')
   );
+}
+
+function getThinkingLevelForModel(modelName: string): ThinkingLevel {
+  return modelName === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -251,10 +256,12 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    const clientAbort = new AbortController();
     let aborted = false;
     res.on('close', () => {
       if (!res.writableEnded) {
         aborted = true;
+        clientAbort.abort();
       }
     });
 
@@ -265,9 +272,6 @@ async function startServer() {
 
       const config: Record<string, unknown> = {
         systemInstruction,
-        thinkingConfig: {
-          thinkingLevel: mode === 'review' || mode === 'improve' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-        },
       };
 
       if (mode === 'review') {
@@ -378,7 +382,7 @@ async function startServer() {
         return;
       }
 
-      const backoffDelays = [0, 1500, 3500];
+      const backoffDelays = [0, 500, 1500];
       let accumulated = '';
       let lastError: unknown = null;
       let succeeded = false;
@@ -397,18 +401,36 @@ async function startServer() {
 
         for (const modelName of MODEL_CANDIDATES) {
           if (aborted) break retryLoop;
+          const modelAbort = new AbortController();
+          const onClientAbort = () => modelAbort.abort();
+          clientAbort.signal.addEventListener('abort', onClientAbort, { once: true });
+          const firstTokenTimer = setTimeout(() => {
+            if (accumulated.length === 0) {
+              modelAbort.abort(new Error('MODEL_TIMEOUT'));
+            }
+          }, 5000);
+
           try {
+            accumulated = '';
             const stream = await ai.models.generateContentStream({
               model: modelName,
               contents: userPrompt,
-              config,
+              config: {
+                ...config,
+                abortSignal: modelAbort.signal,
+                thinkingConfig: {
+                  thinkingLevel: getThinkingLevelForModel(modelName),
+                },
+              },
             });
 
-            accumulated = '';
             for await (const chunk of stream) {
               if (aborted) break retryLoop;
               const text = chunk.text ?? '';
               if (text) {
+                if (accumulated.length === 0) {
+                  clearTimeout(firstTokenTimer);
+                }
                 accumulated += text;
                 if (mode === 'explain' || mode === 'tests' || mode === 'docs') {
                   sendSseEvent(res, { type: 'chunk', text });
@@ -423,11 +445,16 @@ async function startServer() {
               break retryLoop;
             }
           } catch (err) {
-            lastError = err;
+            if (aborted) break retryLoop;
+            const effectiveErr = modelAbort.signal.reason instanceof Error ? modelAbort.signal.reason : err;
+            lastError = effectiveErr;
             // If partial chunks were already sent to the client, do not retry seamlessly
-            if (accumulated.length > 0 || !isRetryableQuotaOrTransientError(err)) {
-              throw err;
+            if (accumulated.length > 0 || !isRetryableQuotaOrTransientError(effectiveErr)) {
+              throw effectiveErr;
             }
+          } finally {
+            clearTimeout(firstTokenTimer);
+            clientAbort.signal.removeEventListener('abort', onClientAbort);
           }
         }
       }
@@ -514,10 +541,12 @@ async function startServer() {
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
 
+    const clientAbort = new AbortController();
     let aborted = false;
     res.on('close', () => {
       if (!res.writableEnded) {
         aborted = true;
+        clientAbort.abort();
       }
     });
 
@@ -553,7 +582,7 @@ async function startServer() {
             }))
         : [];
 
-      const backoffDelays = [0, 1500, 3500];
+      const backoffDelays = [0, 500, 1500];
       let accumulated = '';
       let lastError: unknown = null;
       let succeeded = false;
@@ -568,13 +597,24 @@ async function startServer() {
 
         for (const modelName of MODEL_CANDIDATES) {
           if (aborted) break chatRetryLoop;
+          const modelAbort = new AbortController();
+          const onClientAbort = () => modelAbort.abort();
+          clientAbort.signal.addEventListener('abort', onClientAbort, { once: true });
+          const firstTokenTimer = setTimeout(() => {
+            if (accumulated.length === 0) {
+              modelAbort.abort(new Error('MODEL_TIMEOUT'));
+            }
+          }, 5000);
+
           try {
+            accumulated = '';
             const chat = ai.chats.create({
               model: modelName,
               history: sanitizedHistory,
               config: {
                 systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                abortSignal: modelAbort.signal,
+                thinkingConfig: { thinkingLevel: getThinkingLevelForModel(modelName) },
               },
             });
 
@@ -582,11 +622,13 @@ async function startServer() {
               message: question.trim(),
             });
 
-            accumulated = '';
             for await (const chunk of stream) {
               if (aborted) break chatRetryLoop;
               const text = chunk.text ?? '';
               if (text) {
+                if (accumulated.length === 0) {
+                  clearTimeout(firstTokenTimer);
+                }
                 accumulated += text;
                 sendSseEvent(res, { type: 'chunk', text });
               }
@@ -597,10 +639,15 @@ async function startServer() {
               break chatRetryLoop;
             }
           } catch (err) {
-            lastError = err;
-            if (accumulated.length > 0 || !isRetryableQuotaOrTransientError(err)) {
-              throw err;
+            if (aborted) break chatRetryLoop;
+            const effectiveErr = modelAbort.signal.reason instanceof Error ? modelAbort.signal.reason : err;
+            lastError = effectiveErr;
+            if (accumulated.length > 0 || !isRetryableQuotaOrTransientError(effectiveErr)) {
+              throw effectiveErr;
             }
+          } finally {
+            clearTimeout(firstTokenTimer);
+            clientAbort.signal.removeEventListener('abort', onClientAbort);
           }
         }
       }
