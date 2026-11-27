@@ -1,0 +1,6 @@
+{
+  "name": "CodeLens: AI Code Explainer & Reviewer",
+  "description": "Understand, review, and improve your code in seconds with AI-powered explanations, structured code reviews, side-by-side refactoring diffs, unit tests, and follow-up Q&A.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
