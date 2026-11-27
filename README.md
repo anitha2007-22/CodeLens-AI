@@ -118,7 +118,7 @@
 ## Getting Started
 
 ### Prerequisites
-- **Node.js** `22+`
+- **Node.js** `22.18+`
 - A valid **`GEMINI_API_KEY`**
 
 ### 1. Configure Environment Variables
