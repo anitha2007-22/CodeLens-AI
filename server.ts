@@ -8,7 +8,7 @@ import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const MODEL_CANDIDATES = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
 const MAX_CODE_CHARS = 100000;
 const CACHE_MAX_ENTRIES = 100;
